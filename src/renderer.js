@@ -1,7 +1,7 @@
 // Notez — renderer
 // Note shape: { id, title, content (HTML), created, updated }
 // Content can hold headings (h1 Title, h2 Heading, h3 Subheading), lists, checklists
-// (<ul class="checklist"><li class="checked">), dividers and links to other notes
+// (<ul class="checklist"><li class="checked">, plus <li class="note"> for a line of text under an item), dividers and links to other notes
 // (<a class="note-link" data-note="ID" contenteditable="false">Title</a>).
 
 (() => {
@@ -52,8 +52,8 @@
     tpl.innerHTML = n.content || '';
     const f = tpl.content;
     f.querySelectorAll('a.note-link').forEach((a) => { a.textContent = titleOf(byId(a.dataset.note)); });
-    const items = f.querySelectorAll('ul.checklist > li');
-    const done = f.querySelectorAll('ul.checklist > li.checked').length;
+    const items = f.querySelectorAll('ul.checklist > li:not(.note)');
+    const done = f.querySelectorAll('ul.checklist > li.checked:not(.note)').length;
     const blocks = [...f.querySelectorAll('p, h1, h2, h3, li')].map((b) => b.textContent.trim()).filter(Boolean);
     return { text: blocks.join(' '), first: blocks[0] || '', total: items.length, done };
   }
@@ -395,7 +395,7 @@
       // Ctrl+Enter ticks the checklist item the caret is in.
       const b = currentBlock();
       const list = listOf(b);
-      if (b && b.tagName === 'LI' && list.classList.contains('checklist')) { e.preventDefault(); toggleItem(b); }
+      if (b && b.tagName === 'LI' && list.classList.contains('checklist') && !b.classList.contains('note')) { e.preventDefault(); toggleItem(b); }
       return;
     }
 
@@ -403,20 +403,24 @@
       const b = currentBlock();
       const list = listOf(b);
       if (b && b.tagName === 'LI' && list && list.classList.contains('checklist')) {
-        // New checklist items start unticked.
-        setTimeout(() => {
-          const nb = currentBlock();
-          if (nb && nb.tagName === 'LI' && nb !== b) { nb.classList.remove('checked'); if (!nb.className) nb.removeAttribute('class'); }
-          fixNestedChecklists();
-          onContentChange();
-        });
+        // Enter on an empty text line under an item gives the checkbox back.
+        if (b.classList.contains('note') && !b.textContent.trim()) {
+          e.preventDefault();
+          setItemNote(b, false);
+          return;
+        }
       }
     }
 
     if (e.key === 'Tab') {
       const b = currentBlock();
       e.preventDefault();
-      if (b && b.tagName === 'LI') {
+      const list = b && b.tagName === 'LI' ? listOf(b) : null;
+      if (list && list.classList.contains('checklist') && !list.closest('li')) {
+        // In a checklist, Tab turns the item into a line of text under the item above
+        // (no checkbox); Shift+Tab turns it back into a checklist item.
+        setItemNote(b, !e.shiftKey);
+      } else if (b && b.tagName === 'LI') {
         exec(e.shiftKey ? 'outdent' : 'indent');
         fixNestedChecklists();
         onContentChange();
@@ -436,10 +440,30 @@
     }
   });
 
+  function setItemNote(li, on) {
+    li.classList.toggle('note', on);
+    if (on) li.classList.remove('checked');
+    if (!li.className) li.removeAttribute('class');
+    onContentChange();
+  }
+
   // Nested lists made inside a checklist stay checklists.
   function fixNestedChecklists() {
     el.content.querySelectorAll('ul.checklist ul:not(.checklist)').forEach((u) => u.classList.add('checklist'));
   }
+
+  // New checklist items made with Enter start unticked, with a checkbox.
+  el.content.addEventListener('input', (e) => {
+    if (e.inputType !== 'insertParagraph') return;
+    const nb = currentBlock();
+    const list = nb && nb.tagName === 'LI' ? listOf(nb) : null;
+    if (list && list.classList.contains('checklist')) {
+      nb.classList.remove('checked', 'note');
+      if (!nb.className) nb.removeAttribute('class');
+    }
+    fixNestedChecklists();
+    onContentChange();
+  });
 
   // "[[" opens the note-link picker.
   el.content.addEventListener('input', (e) => {
@@ -459,7 +483,7 @@
 
   // Clicks: tick checkboxes and follow note links.
   el.content.addEventListener('mousedown', (e) => {
-    const li = e.target.closest('ul.checklist > li');
+    const li = e.target.closest('ul.checklist > li:not(.note)');
     if (li && e.target === li) {
       const r = li.getBoundingClientRect();
       if (e.clientX - r.left < 26) { e.preventDefault(); toggleItem(li); return; }
