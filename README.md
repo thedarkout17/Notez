@@ -11,8 +11,8 @@ A simple, dark-themed notes app for Windows.
 ## Get the app
 
 **Download a build:** open the repo's **Actions** tab → latest *Build Windows app* run → download **Notez-windows**. Inside are:
-- `Notez Setup 1.1.0.exe` – installer (adds a Start menu shortcut)
-- `Notez 1.1.0.exe` – portable, runs without installing
+- `Notez Setup 1.1.1.exe` – installer (adds a Start menu shortcut)
+- `Notez 1.1.1.exe` – portable, runs without installing
 
 Windows SmartScreen may warn because the app isn't code-signed: click **More info → Run anyway**.
 
