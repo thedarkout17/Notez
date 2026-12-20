@@ -1,15 +1,19 @@
 // Notez — renderer
-// Note shape: { id, title, type: 'text' | 'checklist', body, items: [{ id, text, done }], created, updated }
+// Note shape: { id, title, content (HTML), created, updated }
+// Content can hold headings (h1 Title, h2 Heading, h3 Subheading), lists, checklists
+// (<ul class="checklist"><li class="checked">), dividers and links to other notes
+// (<a class="note-link" data-note="ID" contenteditable="false">Title</a>).
 
 (() => {
   const $ = (id) => document.getElementById(id);
   const el = {
     search: $('search'), newNote: $('newNote'), list: $('noteList'), count: $('count'),
     empty: $('empty'), emptyNew: $('emptyNew'), note: $('note'),
-    modeText: $('modeText'), modeList: $('modeList'), meta: $('meta'), del: $('deleteNote'),
-    title: $('title'), body: $('body'), checklist: $('checklist'), progress: $('progress'),
-    items: $('items'), addItem: $('addItem'),
-    confirm: $('confirm'), cancelDel: $('cancelDel'), okDel: $('okDel')
+    toolbar: $('toolbar'), blockBtn: $('blockBtn'), blockLabel: $('blockLabel'), blockMenu: $('blockMenu'),
+    del: $('deleteNote'), back: $('back'), backLabel: $('backLabel'),
+    scroller: $('scroller'), title: $('title'), meta: $('meta'), content: $('content'),
+    confirm: $('confirm'), cancelDel: $('cancelDel'), okDel: $('okDel'),
+    picker: $('picker'), pickQ: $('pickQ'), pickList: $('pickList')
   };
 
   // Storage: the Electron app saves to a JSON file; in a plain browser fall back to localStorage.
@@ -22,60 +26,87 @@
   let currentId = null;
   let query = '';
   let saveTimer = null;
+  let listTimer = null;
+  let loaded = false;
+  const history = []; // note ids visited via links, for Back
+
+  document.execCommand('defaultParagraphSeparator', false, 'p');
 
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-  const current = () => notes.find((n) => n.id === currentId);
-
+  const byId = (id) => notes.find((n) => n.id === id);
+  const current = () => byId(currentId);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const titleOf = (n) => (n && n.title.trim()) || 'Untitled';
 
   function fmtDate(ts) {
     const d = new Date(ts), now = new Date();
-    if (d.toDateString() === now.toDateString()) {
-      return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    }
+    if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     const y = new Date(now); y.setDate(now.getDate() - 1);
     if (d.toDateString() === y.toDateString()) return 'Yesterday';
     return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
   }
 
-  function preview(n) {
-    if (n.type === 'checklist') {
-      if (!n.items.length) return 'Empty checklist';
-      const done = n.items.filter((i) => i.done).length;
-      return `${done}/${n.items.length} done · ${n.items.map((i) => i.text).filter(Boolean).join(', ')}`;
-    }
-    return n.body.trim().split('\n').find((l) => l.trim()) || 'No additional text';
+  // Parse stored HTML without running anything (template content is inert).
+  const tpl = document.createElement('template');
+  function summary(n) {
+    tpl.innerHTML = n.content || '';
+    const f = tpl.content;
+    f.querySelectorAll('a.note-link').forEach((a) => { a.textContent = titleOf(byId(a.dataset.note)); });
+    const items = f.querySelectorAll('ul.checklist > li');
+    const done = f.querySelectorAll('ul.checklist > li.checked').length;
+    const blocks = [...f.querySelectorAll('p, h1, h2, h3, li')].map((b) => b.textContent.trim()).filter(Boolean);
+    return { text: blocks.join(' '), first: blocks[0] || '', total: items.length, done };
+  }
+
+  // ---------- Saving ----------
+  function serialize() {
+    const clone = el.content.cloneNode(true);
+    // Drop inline styles and stray spans/fonts the browser sometimes adds while editing.
+    clone.querySelectorAll('[style]').forEach((x) => x.removeAttribute('style'));
+    clone.querySelectorAll('a.note-link').forEach((a) => { a.removeAttribute('title'); a.classList.remove('broken'); });
+    clone.querySelectorAll('span:not([class]), font').forEach((x) => x.replaceWith(...x.childNodes));
+    const html = clone.innerHTML.trim();
+    return /^(<p>(<br>)?<\/p>)?$/.test(html) ? '' : html;
   }
 
   function scheduleSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => store.save(notes), 300);
+    if (loaded) saveTimer = setTimeout(() => store.save(notes), 300);
   }
-  window.addEventListener('beforeunload', () => { clearTimeout(saveTimer); store.save(notes); });
+  window.addEventListener('beforeunload', () => {
+    clearTimeout(saveTimer);
+    if (loaded) (store.saveSync || store.save)(notes);
+  });
 
   function touch() {
     const n = current();
     if (!n) return;
     n.updated = Date.now();
     scheduleSave();
-    renderList();
+    clearTimeout(listTimer);
+    listTimer = setTimeout(renderList, 150);
     el.meta.textContent = 'Edited ' + fmtDate(n.updated);
   }
 
+  function onContentChange() {
+    current().content = serialize();
+    updateBlank();
+    touch();
+  }
+
   // ---------- Sidebar ----------
-  const checkIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 12l3 3 5-6"/></svg>';
-
   function renderList() {
-    const q = query.toLowerCase();
-    const shown = notes
-      .filter((n) => !q || (n.title + ' ' + n.body + ' ' + n.items.map((i) => i.text).join(' ')).toLowerCase().includes(q))
-      .sort((a, b) => b.updated - a.updated);
+    const q = query.trim().toLowerCase();
+    const rows = notes
+      .map((n) => ({ n, s: summary(n) }))
+      .filter(({ n, s }) => !q || (n.title + ' ' + s.text).toLowerCase().includes(q))
+      .sort((a, b) => b.n.updated - a.n.updated);
 
-    el.list.innerHTML = shown.length
-      ? shown.map((n) => `
-        <li data-id="${n.id}" class="${n.id === currentId ? 'active' : ''}">
-          <div class="t">${n.type === 'checklist' ? checkIcon : ''}<span>${esc(n.title.trim() || 'Untitled')}</span></div>
-          <div class="p">${esc(preview(n))}</div>
+    el.list.innerHTML = rows.length
+      ? rows.map(({ n, s }) => `
+        <li class="row ${n.id === currentId ? 'active' : ''}" data-id="${n.id}">
+          <div class="t"><span>${esc(titleOf(n))}</span>${s.total ? `<em>${s.done}/${s.total}</em>` : ''}</div>
+          <div class="p">${esc(s.first || 'No additional text')}</div>
           <div class="d">${fmtDate(n.updated)}</div>
         </li>`).join('')
       : `<li class="none">${notes.length ? 'No matching notes' : 'No notes yet'}</li>`;
@@ -85,239 +116,465 @@
 
   el.list.addEventListener('click', (e) => {
     const li = e.target.closest('li[data-id]');
-    if (li) open(li.dataset.id);
+    if (li && li.dataset.id !== currentId) { history.length = 0; open(li.dataset.id); }
   });
-
   el.search.addEventListener('input', () => { query = el.search.value; renderList(); });
 
-  // ---------- Editor ----------
+  // ---------- Opening notes ----------
+  function refreshLinks() {
+    el.content.querySelectorAll('a.note-link').forEach((a) => {
+      const target = byId(a.dataset.note);
+      a.textContent = target ? titleOf(target) : 'Deleted note';
+      a.classList.toggle('broken', !target);
+      a.setAttribute('contenteditable', 'false');
+      a.title = target ? 'Open “' + titleOf(target) + '”' : 'This note was deleted';
+    });
+  }
+
+  function updateBack() {
+    const prev = byId(history[history.length - 1]);
+    el.back.hidden = !prev;
+    if (prev) el.backLabel.textContent = titleOf(prev);
+  }
+
   function open(id) {
     currentId = id;
     const n = current();
     renderList();
-    if (!n) {
-      el.note.hidden = true;
-      el.empty.hidden = false;
-      return;
-    }
+    updateBack();
+    if (!n) { el.note.hidden = true; el.empty.hidden = false; return; }
     el.empty.hidden = true;
     el.note.hidden = false;
     el.title.value = n.title;
-    el.body.value = n.body;
+    el.content.innerHTML = n.content || '<p><br></p>';
+    refreshLinks();
+    updateBlank();
     el.meta.textContent = 'Edited ' + fmtDate(n.updated);
-    renderMode();
+    el.scroller.scrollTop = 0;
+    updateToolbar();
   }
 
-  function renderMode() {
-    const n = current();
-    const isList = n.type === 'checklist';
-    el.modeText.classList.toggle('on', !isList);
-    el.modeList.classList.toggle('on', isList);
-    el.modeText.setAttribute('aria-selected', !isList);
-    el.modeList.setAttribute('aria-selected', isList);
-    el.body.hidden = isList;
-    el.checklist.hidden = !isList;
-    if (isList) renderItems();
+  function followLink(id) {
+    const target = byId(id);
+    if (!target || id === currentId) return;
+    history.push(currentId);
+    open(id);
   }
 
-  function newNote(type = 'text') {
+  el.back.addEventListener('click', goBack);
+  function goBack() {
+    while (history.length) {
+      const id = history.pop();
+      if (byId(id)) { open(id); return; }
+    }
+    updateBack();
+  }
+
+  function createNote(title = '') {
     const now = Date.now();
-    const n = { id: uid(), title: '', type, body: '', items: [], created: now, updated: now };
-    if (type === 'checklist') n.items.push({ id: uid(), text: '', done: false });
+    const n = { id: uid(), title, content: '', created: now, updated: now };
     notes.push(n);
-    query = '';
-    el.search.value = '';
     scheduleSave();
+    return n;
+  }
+
+  function newNote() {
+    const n = createNote();
+    query = ''; el.search.value = '';
+    history.length = 0;
     open(n.id);
     el.title.focus();
   }
-
-  el.newNote.addEventListener('click', () => newNote());
-  el.emptyNew.addEventListener('click', () => newNote());
+  el.newNote.addEventListener('click', newNote);
+  el.emptyNew.addEventListener('click', newNote);
 
   el.title.addEventListener('input', () => { current().title = el.title.value; touch(); });
   el.title.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
-      const n = current();
-      if (n.type === 'checklist') {
-        if (!n.items.length) addItem(0);
-        else focusItem(0);
-      } else el.body.focus();
+      el.content.focus();
+      placeCaret(el.content.firstChild || el.content, true);
     }
   });
-  el.body.addEventListener('input', () => { current().body = el.body.value; touch(); });
 
-  function setMode(type) {
-    const n = current();
-    if (n.type === type) return;
-    // Carry content across when the other side is empty.
-    if (type === 'checklist' && !n.items.length && n.body.trim()) {
-      n.items = n.body.split('\n').map((l) => l.replace(/^\s*([-*•]|\[[ xX]?\])\s*/, '').trim())
-        .filter(Boolean).map((text) => ({ id: uid(), text, done: false }));
-      n.body = '';
-      el.body.value = '';
-    } else if (type === 'text' && !n.body.trim() && n.items.length) {
-      n.body = n.items.filter((i) => i.text.trim()).map((i) => (i.done ? '[x] ' : '[ ] ') + i.text).join('\n');
-      n.items = [];
-      el.body.value = n.body;
+  // ---------- Editor helpers ----------
+  function updateBlank() {
+    const t = el.content.textContent.trim();
+    const blank = !t && !el.content.querySelector('li, hr, a, h1, h2, h3');
+    el.content.classList.toggle('blank', blank);
+  }
+
+  function placeCaret(node, atStart = false) {
+    const r = document.createRange();
+    r.selectNodeContents(node);
+    r.collapse(atStart);
+    const s = getSelection();
+    s.removeAllRanges(); s.addRange(r);
+  }
+
+  function selectionInEditor() {
+    const s = getSelection();
+    return s.rangeCount && el.content.contains(s.anchorNode) ? s : null;
+  }
+
+  // The block (p / heading / li) the caret is in.
+  function currentBlock() {
+    const s = selectionInEditor();
+    if (!s) return null;
+    let node = s.anchorNode.nodeType === 3 ? s.anchorNode.parentNode : s.anchorNode;
+    while (node && node !== el.content) {
+      if (/^(P|H1|H2|H3|LI|DIV)$/.test(node.tagName)) return node;
+      node = node.parentNode;
     }
-    if (type === 'checklist' && !n.items.length) n.items.push({ id: uid(), text: '', done: false });
-    n.type = type;
-    touch();
-    renderMode();
-    if (type === 'checklist') focusItem(n.items.length - 1);
-    else el.body.focus();
-  }
-  el.modeText.addEventListener('click', () => setMode('text'));
-  el.modeList.addEventListener('click', () => setMode('checklist'));
-
-  // ---------- Checklist ----------
-  const tick = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>';
-  const grip = '<svg viewBox="0 0 12 18" width="10" height="16" fill="currentColor"><circle cx="3" cy="4" r="1.5"/><circle cx="9" cy="4" r="1.5"/><circle cx="3" cy="9" r="1.5"/><circle cx="9" cy="9" r="1.5"/><circle cx="3" cy="14" r="1.5"/><circle cx="9" cy="14" r="1.5"/></svg>';
-  const xIcon = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
-
-  function renderProgress() {
-    const n = current();
-    const total = n.items.length;
-    const done = n.items.filter((i) => i.done).length;
-    const pct = total ? Math.round((done / total) * 100) : 0;
-    el.progress.innerHTML = total
-      ? `<span class="bar"><i></i></span><span>${done} of ${total} done</span>`
-      : '';
-    const fill = el.progress.querySelector('.bar i');
-    if (fill) fill.style.width = pct + '%'; // set via JS: the CSP blocks inline style attributes
+    return null;
   }
 
-  function renderItems() {
-    const n = current();
-    el.items.innerHTML = n.items.map((it) => `
-      <li data-id="${it.id}" class="${it.done ? 'done' : ''}">
-        <span class="grip" draggable="true" title="Drag to reorder">${grip}</span>
-        <button class="box" role="checkbox" aria-checked="${it.done}" aria-label="Toggle item">${tick}</button>
-        <input class="item-text" value="${esc(it.text)}" placeholder="List item" autocomplete="off">
-        <button class="rm" title="Remove item" aria-label="Remove item">${xIcon}</button>
-      </li>`).join('');
-    renderProgress();
+  function exec(cmd, val = null) {
+    el.content.focus();
+    document.execCommand(cmd, false, val);
+    normalize();
   }
 
-  const itemIndex = (node) => {
-    const li = node.closest('li[data-id]');
-    return li ? current().items.findIndex((i) => i.id === li.dataset.id) : -1;
+  // Chrome sometimes puts lists inside <p>. Lift them out, keeping the caret where it was.
+  function normalize() {
+    const bad = el.content.querySelectorAll('p > ul, p > ol, p > h1, p > h2, p > h3, p > p');
+    if (!bad.length) return;
+    const s = getSelection();
+    const r = s.rangeCount ? s.getRangeAt(0) : null;
+    const keep = r && [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
+    new Set([...bad].map((x) => x.parentNode)).forEach((para) => {
+      if (!para.isConnected) return;
+      [...para.childNodes].forEach((c) => { if (c.nodeName === 'BR' && para.childNodes.length > 1) c.remove(); });
+      para.replaceWith(...para.childNodes);
+    });
+    if (keep) {
+      try { const nr = document.createRange(); nr.setStart(keep[0], keep[1]); nr.setEnd(keep[2], keep[3]); s.removeAllRanges(); s.addRange(nr); } catch {}
+    }
+  }
+
+  function setBlock(tag) {
+    const b = currentBlock();
+    // A heading inside a list item: lift it out of the list first.
+    if (b && b.tagName === 'LI' && tag !== 'p') exec(b.parentNode.tagName === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
+    exec('formatBlock', '<' + tag + '>');
+    onContentChange();
+    updateToolbar();
+  }
+
+  function listOf(node) {
+    while (node && node !== el.content) {
+      if (node.tagName === 'UL' || node.tagName === 'OL') return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  function toggleChecklist() {
+    const b = currentBlock();
+    const list = listOf(b);
+    if (list && list.tagName === 'UL' && list.classList.contains('checklist')) {
+      exec('insertUnorderedList'); // turn the list off
+    } else {
+      if (b && /^H[123]$/.test(b.tagName)) exec('formatBlock', '<p>');
+      if (!list || list.tagName === 'OL') exec('insertUnorderedList');
+      const ul = listOf(currentBlock());
+      if (ul) ul.classList.add('checklist');
+    }
+    onContentChange();
+    updateToolbar();
+  }
+
+  function toggleItem(li) {
+    li.classList.toggle('checked');
+    if (!li.className) li.removeAttribute('class');
+    onContentChange();
+  }
+
+  // ---------- Toolbar ----------
+  const blockNames = { H1: 'Title', H2: 'Heading', H3: 'Subheading' };
+
+  el.toolbar.addEventListener('mousedown', (e) => {
+    // Keep the text selection while clicking toolbar buttons.
+    if (e.target.closest('button')) e.preventDefault();
+  });
+
+  el.toolbar.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn === el.blockBtn) { el.blockMenu.hidden = !el.blockMenu.hidden; return; }
+    if (btn.dataset.block) { el.blockMenu.hidden = true; setBlock(btn.dataset.block); return; }
+    const cmd = btn.dataset.cmd;
+    if (!cmd) return;
+    if (!selectionInEditor()) { el.content.focus(); placeCaret(el.content.lastChild || el.content); }
+    if (cmd === 'checklist') toggleChecklist();
+    else if (cmd === 'link') openPicker();
+    else {
+      if ((cmd === 'insertUnorderedList' || cmd === 'insertOrderedList')) {
+        const b = currentBlock();
+        if (b && /^H[123]$/.test(b.tagName)) exec('formatBlock', '<p>');
+        const list = listOf(b);
+        if (cmd === 'insertUnorderedList' && list && list.classList.contains('checklist')) {
+          list.classList.remove('checklist'); // checklist → plain bullets
+          list.querySelectorAll(':scope > li.checked').forEach((li) => li.classList.remove('checked'));
+          onContentChange(); updateToolbar(); return;
+        }
+      }
+      exec(cmd);
+      onContentChange();
+      updateToolbar();
+    }
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (!el.blockMenu.hidden && !e.target.closest('.dd')) el.blockMenu.hidden = true;
+  });
+
+  function updateToolbar() {
+    const s = selectionInEditor();
+    const b = s ? currentBlock() : null;
+    const tag = b ? b.tagName : 'P';
+    el.blockLabel.textContent = blockNames[tag] || 'Body';
+    el.blockMenu.querySelectorAll('button').forEach((m) => m.classList.toggle('on', m.dataset.block.toUpperCase() === tag || (m.dataset.block === 'p' && !blockNames[tag])));
+    const list = b ? listOf(b) : null;
+    const isCheck = !!(list && list.classList.contains('checklist'));
+    el.toolbar.querySelectorAll('[data-cmd]').forEach((btn) => {
+      const c = btn.dataset.cmd;
+      let on = false;
+      if (!s) on = false;
+      else if (c === 'checklist') on = isCheck;
+      else if (c === 'insertUnorderedList') on = !!list && list.tagName === 'UL' && !isCheck;
+      else if (c === 'insertOrderedList') on = !!list && list.tagName === 'OL';
+      else if (c === 'strikeThrough') {
+        // Ticked checklist items look struck through, so check the markup, not the style.
+        let n = s.anchorNode.nodeType === 3 ? s.anchorNode.parentNode : s.anchorNode;
+        while (n && n !== el.content && !on) { on = /^(S|STRIKE|DEL)$/.test(n.tagName); n = n.parentNode; }
+      }
+      else if (['bold', 'italic', 'underline'].includes(c)) {
+        try { on = document.queryCommandState(c); } catch {}
+      }
+      btn.classList.toggle('on', on);
+    });
+  }
+  document.addEventListener('selectionchange', () => { if (!el.note.hidden) updateToolbar(); });
+
+  // ---------- Editing behaviour ----------
+  el.content.addEventListener('input', onContentChange);
+
+  // Markdown-style shortcuts typed at the start of a line, then Space.
+  const shortcuts = {
+    '#': () => setBlock('h1'), '##': () => setBlock('h2'), '###': () => setBlock('h3'),
+    '-': () => exec('insertUnorderedList'), '*': () => exec('insertUnorderedList'),
+    '1.': () => exec('insertOrderedList'),
+    '[]': () => toggleChecklist(), '[ ]': () => toggleChecklist(),
+    '---': () => exec('insertHorizontalRule')
   };
 
-  function focusItem(i, atEnd = true) {
-    const inputs = el.items.querySelectorAll('.item-text');
-    const input = inputs[Math.max(0, Math.min(i, inputs.length - 1))];
-    if (!input) return;
-    input.focus();
-    const pos = atEnd ? input.value.length : 0;
-    input.setSelectionRange(pos, pos);
+  el.content.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+
+    if (e.key === ' ' && !mod) {
+      const b = currentBlock();
+      const s = selectionInEditor();
+      if (b && s && s.isCollapsed && !listOf(b)) {
+        const pre = document.createRange();
+        pre.selectNodeContents(b);
+        pre.setEnd(s.anchorNode, s.anchorOffset);
+        const typed = pre.toString();
+        if (shortcuts[typed] && b.textContent === typed) {
+          e.preventDefault();
+          b.innerHTML = '<br>';
+          placeCaret(b, true);
+          shortcuts[typed]();
+          onContentChange();
+          return;
+        }
+      }
+    }
+
+    if (e.key === 'Enter' && mod) {
+      // Ctrl+Enter ticks the checklist item the caret is in.
+      const b = currentBlock();
+      const list = listOf(b);
+      if (b && b.tagName === 'LI' && list.classList.contains('checklist')) { e.preventDefault(); toggleItem(b); }
+      return;
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      const b = currentBlock();
+      const list = listOf(b);
+      if (b && b.tagName === 'LI' && list && list.classList.contains('checklist')) {
+        // New checklist items start unticked.
+        setTimeout(() => {
+          const nb = currentBlock();
+          if (nb && nb.tagName === 'LI' && nb !== b) { nb.classList.remove('checked'); if (!nb.className) nb.removeAttribute('class'); }
+          fixNestedChecklists();
+          onContentChange();
+        });
+      }
+    }
+
+    if (e.key === 'Tab') {
+      const b = currentBlock();
+      e.preventDefault();
+      if (b && b.tagName === 'LI') {
+        exec(e.shiftKey ? 'outdent' : 'indent');
+        fixNestedChecklists();
+        onContentChange();
+      } else if (!e.shiftKey) exec('insertText', '\t');
+    }
+
+    // Backspace at the very start of a heading turns it back into body text.
+    if (e.key === 'Backspace') {
+      const b = currentBlock();
+      const s = selectionInEditor();
+      if (b && s && s.isCollapsed && /^H[123]$/.test(b.tagName)) {
+        const pre = document.createRange();
+        pre.selectNodeContents(b);
+        pre.setEnd(s.anchorNode, s.anchorOffset);
+        if (pre.toString() === '') { e.preventDefault(); setBlock('p'); }
+      }
+    }
+  });
+
+  // Nested lists made inside a checklist stay checklists.
+  function fixNestedChecklists() {
+    el.content.querySelectorAll('ul.checklist ul:not(.checklist)').forEach((u) => u.classList.add('checklist'));
   }
 
-  function addItem(at, text = '') {
-    const n = current();
-    n.items.splice(at, 0, { id: uid(), text, done: false });
-    touch();
-    renderItems();
-    focusItem(at, false);
+  // "[[" opens the note-link picker.
+  el.content.addEventListener('input', (e) => {
+    if (e.inputType !== 'insertText' || e.data !== '[') return;
+    const s = selectionInEditor();
+    if (!s || !s.isCollapsed || s.anchorNode.nodeType !== 3) return;
+    const t = s.anchorNode.textContent, o = s.anchorOffset;
+    if (t.slice(o - 2, o) === '[[') {
+      const r = document.createRange();
+      r.setStart(s.anchorNode, o - 2); r.setEnd(s.anchorNode, o);
+      s.removeAllRanges(); s.addRange(r);
+      document.execCommand('delete');
+      onContentChange();
+      openPicker();
+    }
+  });
+
+  // Clicks: tick checkboxes and follow note links.
+  el.content.addEventListener('mousedown', (e) => {
+    const li = e.target.closest('ul.checklist > li');
+    if (li && e.target === li) {
+      const r = li.getBoundingClientRect();
+      if (e.clientX - r.left < 26) { e.preventDefault(); toggleItem(li); return; }
+    }
+    const a = e.target.closest('a.note-link');
+    if (a && e.button === 0) { e.preventDefault(); followLink(a.dataset.note); }
+  });
+
+  // Paste and drop as plain text so outside formatting doesn't leak in.
+  el.content.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData.getData('text/plain');
+    if (text) exec('insertText', text);
+  });
+  el.content.addEventListener('drop', (e) => {
+    e.preventDefault();
+    const text = e.dataTransfer.getData('text/plain');
+    if (!text) return;
+    const r = document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (r) { const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+    exec('insertText', text);
+  });
+
+  // ---------- Link picker ----------
+  let savedRange = null;
+  let pickRows = [];
+  let pickSel = 0;
+
+  function openPicker() {
+    const s = selectionInEditor();
+    savedRange = s ? s.getRangeAt(0).cloneRange() : null;
+    const selected = s && !s.isCollapsed ? s.toString().trim() : '';
+    el.pickQ.value = selected;
+    el.picker.hidden = false;
+    renderPicker();
+    el.pickQ.focus();
+    el.pickQ.select();
   }
 
-  el.addItem.addEventListener('click', () => addItem(current().items.length));
-
-  el.items.addEventListener('input', (e) => {
-    if (!e.target.classList.contains('item-text')) return;
-    current().items[itemIndex(e.target)].text = e.target.value;
-    touch();
-  });
-
-  el.items.addEventListener('click', (e) => {
-    const i = itemIndex(e.target);
-    if (i < 0) return;
-    const n = current();
-    if (e.target.closest('.box')) {
-      n.items[i].done = !n.items[i].done;
-      const li = e.target.closest('li');
-      li.classList.toggle('done', n.items[i].done);
-      e.target.closest('.box').setAttribute('aria-checked', n.items[i].done);
-      renderProgress();
-      touch();
-    } else if (e.target.closest('.rm')) {
-      n.items.splice(i, 1);
-      touch();
-      renderItems();
+  function closePicker(restore = true) {
+    el.picker.hidden = true;
+    if (restore && savedRange) {
+      el.content.focus();
+      const s = getSelection(); s.removeAllRanges(); s.addRange(savedRange);
     }
-  });
+  }
 
-  el.items.addEventListener('keydown', (e) => {
-    if (!e.target.classList.contains('item-text')) return;
-    const input = e.target;
-    const i = itemIndex(input);
-    const n = current();
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-      // Ctrl+Enter ticks the focused item.
-      e.preventDefault();
-      input.closest('li').querySelector('.box').click();
-      input.focus();
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      // Split the item at the cursor, like a real list editor.
-      const pos = input.selectionStart;
-      const rest = input.value.slice(pos);
-      n.items[i].text = input.value.slice(0, pos);
-      addItem(i + 1, rest);
-    } else if (e.key === 'Backspace' && input.selectionStart === 0 && input.selectionEnd === 0 && i > 0) {
-      e.preventDefault();
-      // Merge into the item above.
-      const prev = n.items[i - 1];
-      const join = prev.text.length;
-      prev.text += n.items[i].text;
-      n.items.splice(i, 1);
-      touch();
-      renderItems();
-      focusItem(i - 1);
-      el.items.querySelectorAll('.item-text')[i - 1].setSelectionRange(join, join);
-    } else if (e.key === 'ArrowUp' && i > 0) {
-      e.preventDefault(); focusItem(i - 1);
-    } else if (e.key === 'ArrowDown' && i < n.items.length - 1) {
-      e.preventDefault(); focusItem(i + 1);
-    }
-  });
+  function renderPicker() {
+    const q = el.pickQ.value.trim().toLowerCase();
+    const matches = notes
+      .filter((n) => n.id !== currentId)
+      .filter((n) => !q || titleOf(n).toLowerCase().includes(q))
+      .sort((a, b) => {
+        const ax = titleOf(a).toLowerCase().startsWith(q) ? 0 : 1, bx = titleOf(b).toLowerCase().startsWith(q) ? 0 : 1;
+        return ax - bx || b.updated - a.updated;
+      })
+      .slice(0, 30);
+    pickRows = matches.map((n) => ({ id: n.id }));
+    const exact = matches.some((n) => titleOf(n).toLowerCase() === q);
+    if (q && !exact) pickRows.push({ create: el.pickQ.value.trim() });
+    pickSel = Math.min(pickSel, Math.max(0, pickRows.length - 1));
+    if (!pickRows.length) { el.pickList.innerHTML = '<li class="none">Type a name to create a new note</li>'; return; }
+    el.pickList.innerHTML = pickRows.map((r, i) => {
+      if (r.create) return `<li data-i="${i}" class="${i === pickSel ? 'sel' : ''}"><span class="pt new">+ New note “${esc(r.create)}”</span></li>`;
+      const n = byId(r.id);
+      return `<li data-i="${i}" class="${i === pickSel ? 'sel' : ''}"><span class="pt">${esc(titleOf(n))}</span><span class="pp">${esc(summary(n).first)}</span></li>`;
+    }).join('');
+    el.pickList.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+  }
 
-  // Drag to reorder
-  let dragId = null;
-  el.items.addEventListener('dragstart', (e) => {
-    const li = e.target.closest('li[data-id]');
-    if (!li) return;
-    dragId = li.dataset.id;
-    li.classList.add('dragging');
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setDragImage(li, 20, 20);
+  function choose(i) {
+    const r = pickRows[i];
+    if (!r) return;
+    const target = r.create ? createNote(r.create) : byId(r.id);
+    closePicker(true);
+    insertLink(target);
+  }
+
+  function insertLink(target) {
+    const s = selectionInEditor();
+    if (!s) return;
+    const r = s.getRangeAt(0);
+    r.deleteContents();
+    const a = document.createElement('a');
+    a.className = 'note-link';
+    a.dataset.note = target.id;
+    a.setAttribute('contenteditable', 'false');
+    a.textContent = titleOf(target);
+    const space = document.createTextNode('\u00a0');
+    r.insertNode(space);
+    r.insertNode(a);
+    // Remove a placeholder <br> left in an otherwise empty block.
+    const br = a.parentNode && [...a.parentNode.childNodes].find((n) => n.nodeName === 'BR');
+    if (br && a.parentNode.lastChild === br) br.remove();
+    const after = document.createRange();
+    after.setStart(space, 1); after.collapse(true);
+    s.removeAllRanges(); s.addRange(after);
+    refreshLinks();
+    onContentChange();
+    renderList();
+  }
+
+  el.pickQ.addEventListener('input', () => { pickSel = 0; renderPicker(); });
+  el.pickQ.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); pickSel = Math.min(pickSel + 1, pickRows.length - 1); renderPicker(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); pickSel = Math.max(pickSel - 1, 0); renderPicker(); }
+    else if (e.key === 'Enter') { e.preventDefault(); choose(pickSel); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePicker(true); }
   });
-  el.items.addEventListener('dragover', (e) => {
-    if (!dragId) return;
-    e.preventDefault();
-    el.items.querySelectorAll('.over').forEach((x) => x.classList.remove('over'));
-    const li = e.target.closest('li[data-id]');
-    if (li && li.dataset.id !== dragId) li.classList.add('over');
+  el.pickList.addEventListener('mousedown', (e) => e.preventDefault());
+  el.pickList.addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-i]');
+    if (li) choose(+li.dataset.i);
   });
-  el.items.addEventListener('drop', (e) => {
-    e.preventDefault();
-    const li = e.target.closest('li[data-id]');
-    const n = current();
-    if (li && dragId && li.dataset.id !== dragId) {
-      const from = n.items.findIndex((i) => i.id === dragId);
-      const [moved] = n.items.splice(from, 1);
-      const to = n.items.findIndex((i) => i.id === li.dataset.id);
-      n.items.splice(to, 0, moved);
-      touch();
-      renderItems();
-    }
-  });
-  el.items.addEventListener('dragend', () => {
-    dragId = null;
-    el.items.querySelectorAll('.dragging, .over').forEach((x) => x.classList.remove('dragging', 'over'));
-  });
+  el.picker.addEventListener('mousedown', (e) => { if (e.target === el.picker) closePicker(true); });
 
   // ---------- Delete ----------
   el.del.addEventListener('click', () => { el.confirm.hidden = false; el.okDel.focus(); });
@@ -327,6 +584,9 @@
     el.confirm.hidden = true;
     notes = notes.filter((n) => n.id !== currentId);
     scheduleSave();
+    // Go back if we came here through a link, otherwise to the most recent note.
+    while (history.length && !byId(history[history.length - 1])) history.pop();
+    if (history.length) { goBack(); return; }
     const next = [...notes].sort((a, b) => b.updated - a.updated)[0];
     open(next ? next.id : null);
   });
@@ -334,22 +594,44 @@
   // ---------- Shortcuts ----------
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
-    if (e.key === 'Escape' && !el.confirm.hidden) el.confirm.hidden = true;
+    if (e.key === 'Escape' && !el.confirm.hidden) { el.confirm.hidden = true; return; }
+    if (e.key === 'Escape' && !el.blockMenu.hidden) { el.blockMenu.hidden = true; return; }
+    if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); return; }
     if (!mod) return;
     const k = e.key.toLowerCase();
-    if (k === 'n' && !e.shiftKey) { e.preventDefault(); newNote(); }
-    else if (k === 'n' && e.shiftKey) { e.preventDefault(); newNote('checklist'); }
+    if (k === 'n') { e.preventDefault(); newNote(); }
     else if (k === 'f') { e.preventDefault(); el.search.focus(); el.search.select(); }
-    else if (k === 'l' && current()) { e.preventDefault(); setMode(current().type === 'checklist' ? 'text' : 'checklist'); }
+    if (!current() || !el.picker.hidden) return;
+    const inEditor = !!selectionInEditor();
+    if (k === 'k') { e.preventDefault(); if (!inEditor) { el.content.focus(); placeCaret(el.content.lastChild || el.content); } openPicker(); }
+    if (!inEditor) return;
+    if (e.altKey && ['0', '1', '2', '3'].includes(e.key)) { e.preventDefault(); setBlock(e.key === '0' ? 'p' : 'h' + e.key); }
+    else if (e.shiftKey && (e.code === 'Digit8')) { e.preventDefault(); exec('insertUnorderedList'); onContentChange(); }
+    else if (e.shiftKey && (e.code === 'Digit7')) { e.preventDefault(); exec('insertOrderedList'); onContentChange(); }
+    else if (e.shiftKey && (e.code === 'Digit9')) { e.preventDefault(); toggleChecklist(); }
   });
 
   // ---------- Boot ----------
-  store.load().then((loaded) => {
-    notes = Array.isArray(loaded) ? loaded.map((n) => ({
-      id: n.id || uid(), title: n.title || '', type: n.type === 'checklist' ? 'checklist' : 'text',
-      body: n.body || '', items: Array.isArray(n.items) ? n.items : [],
+  // Older versions stored { type, body, items }: convert them to rich content.
+  function migrate(n) {
+    const out = {
+      id: n.id || uid(), title: n.title || '',
       created: n.created || Date.now(), updated: n.updated || Date.now()
-    })) : [];
+    };
+    if (typeof n.content === 'string') { out.content = n.content; return out; }
+    let html = '';
+    if (n.body && n.body.trim()) html += n.body.split('\n').map((l) => `<p>${l ? esc(l) : '<br>'}</p>`).join('');
+    if (Array.isArray(n.items) && n.items.length) {
+      html += '<ul class="checklist">' + n.items.map((i) => `<li${i.done ? ' class="checked"' : ''}>${esc(i.text || '') || '<br>'}</li>`).join('') + '</ul>';
+    }
+    out.content = html;
+    return out;
+  }
+
+  store.load().then((data) => {
+    notes = Array.isArray(data) ? data.map(migrate) : [];
+    loaded = true;
+    if (Array.isArray(data) && data.some((n) => typeof n.content !== 'string')) scheduleSave();
     const first = [...notes].sort((a, b) => b.updated - a.updated)[0];
     open(first ? first.id : null);
   });

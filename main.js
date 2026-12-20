@@ -39,6 +39,9 @@ function createWindow() {
       nodeIntegration: false
     }
   });
+  // Stay on the app page: never navigate away or open pop-up windows.
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
 }
 
@@ -46,6 +49,11 @@ ipcMain.handle('notes:load', () => loadNotes());
 ipcMain.handle('notes:save', (_e, notes) => {
   saveNotes(notes);
   return true;
+});
+
+// Used when the window closes, so the last keystrokes are written before quitting.
+ipcMain.on('notes:saveSync', (e, notes) => {
+  try { saveNotes(notes); e.returnValue = true; } catch { e.returnValue = false; }
 });
 
 app.whenReady().then(() => {
