@@ -97,6 +97,22 @@ input { font: inherit; color: inherit; }
 }
 .row:hover .add { display: grid; }
 .row .add:hover { color: var(--ink); background: #45443f; }
+/* The open note's sections, listed under it */
+.sections ul { list-style: none; margin: 2px 0 8px; padding: 0 0 0 10px; border-left: 1px solid var(--line); margin-left: 12px; }
+.sections li[data-sec] {
+  padding: 3px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sections li[data-sec]:hover { background: var(--hover); color: var(--ink); }
+.sections li.lvl1 { font-family: var(--serif); font-size: 14px; color: var(--ink); }
+.sections li.lvl2 { padding-left: 20px; }
+.sections li.lvl3 { padding-left: 34px; font-size: 12.5px; }
+.sections li.cur { color: var(--accent); background: var(--accent-soft); }
+.sections li[data-sec] { touch-action: none; }
+.sorting, .sorting * { cursor: grabbing !important; user-select: none; }
+.sections li.dragging { background: var(--active); color: var(--ink); }
+.sections li.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.sections li.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
 .none { color: var(--faint); padding: 16px 10px; }
 .side-foot { padding: 8px 16px 12px; color: var(--faint); font-size: 12px; }
 
@@ -173,12 +189,36 @@ input { font: inherit; color: inherit; }
 .content h1 { font-family: var(--serif); font-weight: 500; font-size: 27px; line-height: 1.25; margin: 1.3em 0 .4em; }
 .content h2 {
   font-family: var(--serif); font-weight: 500; font-size: 21px; line-height: 1.3;
-  margin: 1.2em 0 .35em; padding-bottom: .25em; border-bottom: 1px solid var(--line);
+  margin: 1.2em 0 .35em; padding-bottom: .25em;
+}
+/* Heading underline, drawn as a background so it starts after the drag-handle gutter. */
+#content > h2 {
+  background-image: linear-gradient(var(--line), var(--line));
+  background-size: calc(100% - 22px) 1px; background-position: 22px 100%;
+}
+#content > h2:hover, #content > h2.drag {
+  background-image: var(--grip), linear-gradient(var(--line), var(--line));
+  background-size: 10px 16px, calc(100% - 22px) 1px;
+  background-position: 5px center, 22px 100%;
 }
 .content h3 { font-size: 16px; font-weight: 650; margin: 1em 0 .25em; color: #f2efe9; }
 .content ul, .content ol { margin: 0 0 .5em; padding-left: 26px; }
 .content li { margin: .1em 0; }
 .content li::marker { color: var(--muted); }
+.content h1, .content h2, .content h3 { border-radius: 4px; transition: background-color .6s; }
+/* Headings get the same 22px drag-handle gutter as checklist items. */
+.content > h1, .content > h2, .content > h3 {
+  margin-left: -22px; padding-left: 22px; position: relative;
+  background-repeat: no-repeat; background-position: 5px center; background-size: 10px 16px;
+}
+.content > h1:hover, .content > h2:hover, .content > h3:hover { background-image: var(--grip); }
+.content > .drag-hidden { display: none; }
+.content > h1.drag, .content > h2.drag, .content > h3.drag { background-color: var(--active); background-image: var(--grip); }
+.content > .drag[data-more]::after {
+  content: attr(data-more); font: 500 12px var(--sans); color: var(--muted);
+  margin-left: 12px; vertical-align: middle;
+}
+.content .flash { background-color: var(--accent-soft); transition: none; }
 .content hr { border: 0; border-top: 1px solid var(--line); margin: 1.4em 0; }
 .content b, .content strong { font-weight: 650; }
 
@@ -241,6 +281,7 @@ input { font: inherit; color: inherit; }
 #pickList .pt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #pickList .pp { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; text-align: right; }
 #pickList .new { color: var(--accent); }
+#pickList .hash { color: var(--accent); font-weight: 600; }
 .pick-hint { color: var(--faint); font-size: 11.5px; padding: 6px 10px 2px; }
 
 @media (max-width: 760px) {

@@ -2,7 +2,8 @@
 // Note shape: { id, title, content (HTML), created, updated }
 // Content can hold headings (h1 Title, h2 Heading, h3 Subheading), lists, checklists
 // (<ul class="checklist"><li class="checked">, plus <li class="note"> for a line of text under an item), dividers and links to other notes
-// (<a class="note-link" data-note="ID" contenteditable="false">Title</a>).
+// (<a class="note-link" data-note="ID" contenteditable="false">Title</a>), or to a heading
+// (data-section="HEADING-ID"). Headings carry data-id so links to them survive edits.
 
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -28,7 +29,8 @@
   let saveTimer = null;
   let listTimer = null;
   let loaded = false;
-  const history = []; // note ids visited via links, for Back
+  let side = null; // sidebar section drag: { row, startY, active, anchorId }
+  const history = []; // { id, top } of places left by following a link, for Back
 
   document.execCommand('defaultParagraphSeparator', false, 'p');
 
@@ -58,12 +60,39 @@
     return { text: blocks.join(' '), first: blocks[0] || '', total: items.length, done };
   }
 
+  // ---------- Headings (sections) ----------
+  const HEADS = 'h1, h2, h3';
+
+  // Give every heading a stable id; a heading split with Enter gets a fresh one.
+  function ensureHeadingIds(root) {
+    const seen = new Set();
+    let changed = false;
+    root.querySelectorAll(HEADS).forEach((h) => {
+      if (!h.dataset.id || seen.has(h.dataset.id)) { h.dataset.id = 'h' + uid(); changed = true; }
+      seen.add(h.dataset.id);
+    });
+    return changed;
+  }
+
+  // Headings of a note: from the live editor for the open note, else from its saved HTML.
+  function sectionsOf(n) {
+    let root;
+    if (n.id === currentId && !el.note.hidden) root = el.content;
+    else { tpl.innerHTML = n.content || ''; root = tpl.content; }
+    return [...root.querySelectorAll(HEADS)]
+      .map((h) => ({ id: h.dataset.id, level: +h.tagName[1], text: h.textContent.trim() }))
+      .filter((h) => h.id);
+  }
+
   // ---------- Saving ----------
   function serialize() {
     const clone = el.content.cloneNode(true);
     // Drop inline styles and stray spans/fonts the browser sometimes adds while editing.
     clone.querySelectorAll('[style]').forEach((x) => x.removeAttribute('style'));
     clone.querySelectorAll('a.note-link').forEach((a) => { a.removeAttribute('title'); a.classList.remove('broken'); });
+    clone.querySelectorAll('.flash, .drag, .drag-lead, .drag-hidden').forEach((x) => x.classList.remove('flash', 'drag', 'drag-lead', 'drag-hidden'));
+    clone.querySelectorAll('[data-more]').forEach((x) => delete x.dataset.more);
+    clone.querySelectorAll('[class=""]').forEach((x) => x.removeAttribute('class'));
     clone.querySelectorAll('span:not([class]), font').forEach((x) => x.replaceWith(...x.childNodes));
     const html = clone.innerHTML.trim();
     return /^(<p>(<br>)?<\/p>)?$/.test(html) ? '' : html;
@@ -84,11 +113,12 @@
     n.updated = Date.now();
     scheduleSave();
     clearTimeout(listTimer);
-    listTimer = setTimeout(renderList, 150);
+    listTimer = setTimeout(() => { renderList(); trackSection(); }, 150);
     el.meta.textContent = 'Edited ' + fmtDate(n.updated);
   }
 
   function onContentChange() {
+    ensureHeadingIds(el.content);
     current().content = serialize();
     updateBlank();
     touch();
@@ -96,6 +126,7 @@
 
   // ---------- Sidebar ----------
   function renderList() {
+    if (side && side.active) return;
     const q = query.trim().toLowerCase();
     const rows = notes
       .map((n) => ({ n, s: summary(n) }))
@@ -108,33 +139,93 @@
           <div class="t"><span>${esc(titleOf(n))}</span>${s.total ? `<em>${s.done}/${s.total}</em>` : ''}</div>
           <div class="p">${esc(s.first || 'No additional text')}</div>
           <div class="d">${fmtDate(n.updated)}</div>
-        </li>`).join('')
+        </li>${n.id === currentId ? sectionRows(n) : ''}`).join('')
       : `<li class="none">${notes.length ? 'No matching notes' : 'No notes yet'}</li>`;
 
     el.count.textContent = notes.length === 1 ? '1 note' : `${notes.length} notes`;
   }
 
+  // The open note's headings, listed under it in the sidebar.
+  function sectionRows(n) {
+    const secs = sectionsOf(n).filter((h) => h.text);
+    if (!secs.length) return '';
+    return '<li class="sections"><ul>' + secs.map((h) =>
+      `<li data-sec="${h.id}" class="lvl${h.level}${h.id === curSection ? ' cur' : ''}" title="${esc(h.text)}">${esc(h.text)}</li>`).join('') + '</ul></li>';
+  }
+
+  let curSection = null;
+  // Highlight the section being read as the note scrolls.
+  function trackSection() {
+    const top = el.scroller.getBoundingClientRect().top + 90;
+    let cur = null;
+    for (const h of el.content.querySelectorAll(HEADS)) {
+      if (h.getBoundingClientRect().top <= top) cur = h.dataset.id; else break;
+    }
+    if (cur === curSection) return;
+    curSection = cur;
+    el.list.querySelectorAll('[data-sec]').forEach((x) => x.classList.toggle('cur', x.dataset.sec === cur));
+  }
+  el.scroller.addEventListener('scroll', trackSection, { passive: true });
+
+  function scrollToSection(sec) {
+    const h = sec && [...el.content.querySelectorAll(HEADS)].find((x) => x.dataset.id === sec);
+    if (!h) return false;
+    el.scroller.scrollTo({ top: el.scroller.scrollTop + h.getBoundingClientRect().top - el.scroller.getBoundingClientRect().top - 24 });
+    h.classList.remove('flash'); void h.offsetWidth; h.classList.add('flash');
+    setTimeout(() => h.classList.remove('flash'), 1300);
+    // Put the caret at the end of the heading so typing continues there.
+    el.content.focus({ preventScroll: true });
+    placeCaret(h);
+    trackSection();
+    return true;
+  }
+
   el.list.addEventListener('click', (e) => {
+    const sec = e.target.closest('[data-sec]');
+    if (sec) { scrollToSection(sec.dataset.sec); return; }
     const li = e.target.closest('li[data-id]');
     if (li && li.dataset.id !== currentId) { history.length = 0; open(li.dataset.id); }
   });
   el.search.addEventListener('input', () => { query = el.search.value; renderList(); });
 
   // ---------- Opening notes ----------
+  // Bring each link's text up to date with the note title / heading it points to.
+  // A link to a heading that changed level (and so lost its id) is matched again by its text.
   function refreshLinks() {
+    let rebound = false;
     el.content.querySelectorAll('a.note-link').forEach((a) => {
       const target = byId(a.dataset.note);
-      a.textContent = target ? titleOf(target) : 'Deleted note';
-      a.classList.toggle('broken', !target);
       a.setAttribute('contenteditable', 'false');
-      a.title = target ? 'Open “' + titleOf(target) + '”' : 'This note was deleted';
+      if (!target) {
+        a.textContent = 'Deleted note'; a.classList.add('broken'); a.title = 'This note was deleted';
+        return;
+      }
+      const same = target.id === currentId;
+      if (!a.dataset.section) {
+        a.textContent = titleOf(target); a.classList.remove('broken');
+        a.title = 'Open “' + titleOf(target) + '”';
+        return;
+      }
+      const secs = sectionsOf(target);
+      let h = secs.find((x) => x.id === a.dataset.section);
+      if (!h && a.dataset.label) {
+        h = secs.find((x) => x.text === a.dataset.label);
+        if (h) { a.dataset.section = h.id; rebound = true; }
+      }
+      const label = h ? h.text : (a.dataset.label || 'Missing section');
+      if (h && a.dataset.label !== h.text) { a.dataset.label = h.text; rebound = true; }
+      a.textContent = same ? label : titleOf(target) + ' › ' + label;
+      a.classList.toggle('broken', !h);
+      a.title = h ? 'Go to “' + label + '”' : 'This section was removed';
     });
+    return rebound;
   }
 
   function updateBack() {
-    const prev = byId(history[history.length - 1]);
+    const last = history[history.length - 1];
+    const prev = last && byId(last.id);
     el.back.hidden = !prev;
-    if (prev) el.backLabel.textContent = titleOf(prev);
+    if (prev) el.backLabel.textContent = last.id === currentId ? 'Back' : titleOf(prev);
   }
 
   function open(id) {
@@ -147,25 +238,37 @@
     el.note.hidden = false;
     el.title.value = n.title;
     el.content.innerHTML = n.content || '<p><br></p>';
-    refreshLinks();
+    curSection = null;
+    // Older notes may have headings without ids, or links whose heading moved: save the fix quietly.
+    const fixed = ensureHeadingIds(el.content) | refreshLinks();
+    if (fixed) { n.content = serialize(); scheduleSave(); }
     updateBlank();
     el.meta.textContent = 'Edited ' + fmtDate(n.updated);
     el.scroller.scrollTop = 0;
     updateToolbar();
   }
 
-  function followLink(id) {
+  function followLink(id, section) {
     const target = byId(id);
-    if (!target || id === currentId) return;
-    history.push(currentId);
-    open(id);
+    if (!target) return;
+    if (id === currentId && !section) return;
+    history.push({ id: currentId, top: el.scroller.scrollTop });
+    if (id !== currentId) open(id);
+    else updateBack();
+    if (section) scrollToSection(section);
+    renderList();
   }
 
   el.back.addEventListener('click', goBack);
   function goBack() {
     while (history.length) {
-      const id = history.pop();
-      if (byId(id)) { open(id); return; }
+      const h = history.pop();
+      if (!byId(h.id)) continue;
+      if (h.id !== currentId) open(h.id);
+      el.scroller.scrollTop = h.top;
+      updateBack();
+      trackSection();
+      return;
     }
     updateBack();
   }
@@ -493,15 +596,16 @@
       if (x >= GRIP && x < BOX) { e.preventDefault(); toggleItem(li); return; }
     }
     const a = e.target.closest('a.note-link');
-    if (a && e.button === 0) { e.preventDefault(); followLink(a.dataset.note); }
+    if (a && e.button === 0) { e.preventDefault(); followLink(a.dataset.note, a.dataset.section); }
   });
 
-  // ---------- Drag checklist items to reorder ----------
-  // Grab the dotted handle to drag at once, or press and hold anywhere on an item.
-  // An item's note lines (Tab lines under it) move with it.
+  // ---------- Drag to reorder: checklist items and heading sections ----------
+  // Grab the dotted handle to drag at once, or press and hold on the item or heading.
+  // A checklist item carries its note lines (Tab lines under it). A heading carries its whole
+  // section: everything up to the next heading of the same or a higher level.
   const HOLD_MS = 350;
   let hold = null;   // pending press-and-hold
-  let drag = null;   // active drag
+  let drag = null;   // active drag: { kind: 'item' | 'head', lead, group, home, moved }
 
   const itemOf = (li) => {
     while (li && li.classList.contains('note')) li = li.previousElementSibling;
@@ -514,48 +618,95 @@
     return g;
   };
 
+  const isHead = (n) => n && n.nodeType === 1 && /^H[123]$/.test(n.tagName);
+  const levelOf = (h) => +h.tagName[1];
+  // Top-level heading the event is on (headings inside other blocks aren't draggable).
+  const headAt = (t) => { const h = t.closest && t.closest(HEADS); return h && h.parentNode === el.content ? h : null; };
+  // A heading plus the blocks under it, until a heading of the same or higher level.
+  function sectionGroup(h) {
+    const g = [h];
+    let n = h.nextSibling;
+    while (n && !(isHead(n) && levelOf(n) <= levelOf(h))) { g.push(n); n = n.nextSibling; }
+    return g;
+  }
+  // Where a section may be dropped: before a heading of the same or higher level (or at the end).
+  const dropTargets = (h, group) => [...el.content.children]
+    .filter((x) => isHead(x) && levelOf(x) <= levelOf(h) && !group.includes(x));
+
+  function moveNodes(group, parent, anchor) {
+    const frag = document.createDocumentFragment();
+    group.forEach((n) => frag.appendChild(n));
+    parent.insertBefore(frag, anchor);
+  }
+
   el.content.addEventListener('mousemove', (e) => {
     if (drag) return;
     const li = e.target.closest('ul.checklist > li:not(.note)');
-    el.content.classList.toggle('over-grip', !!li && e.target === li && gutterX(li, e) < GRIP);
+    const h = headAt(e.target);
+    const onGrip = (li && e.target === li && gutterX(li, e) < GRIP) || (h && gutterX(h, e) < GRIP);
+    el.content.classList.toggle('over-grip', !!onGrip);
   });
 
   el.content.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || drag) return;
+    if (e.button !== 0 || drag || e.target.closest('a.note-link')) return;
+    const h = headAt(e.target);
+    if (h) {
+      if (gutterX(h, e) < GRIP) { e.preventDefault(); startDrag('head', h, e); return; }
+      hold = { kind: 'head', el: h, x: e.clientX, y: e.clientY,
+        timer: setTimeout(() => { const x = hold; hold = null; if (x) startDrag('head', x.el, x); }, HOLD_MS) };
+      return;
+    }
     const li = e.target.closest('ul.checklist > li');
-    if (!li || e.target.closest('a.note-link')) return;
+    if (!li) return;
     const item = itemOf(li);
     if (!item) return;
     const x = gutterX(li, e);
     if (e.target === li && x >= GRIP && x < BOX && !li.classList.contains('note')) return; // checkbox
     if (e.target === li && x < GRIP && !li.classList.contains('note')) {
       e.preventDefault();
-      startDrag(item, e);
+      startDrag('item', item, e);
       return;
     }
-    hold = { item, x: e.clientX, y: e.clientY, id: e.pointerId,
-      timer: setTimeout(() => { const h = hold; hold = null; if (h) startDrag(h.item, h); }, HOLD_MS) };
+    hold = { kind: 'item', el: item, x: e.clientX, y: e.clientY,
+      timer: setTimeout(() => { const h2 = hold; hold = null; if (h2) startDrag('item', h2.el, h2); }, HOLD_MS) };
   });
 
   function cancelHold() { if (hold) { clearTimeout(hold.timer); hold = null; } }
 
-  function startDrag(item, at) {
-    const group = groupOf(item);
-    drag = {
-      group, list: item.parentNode,
-      home: { parent: item.parentNode, next: group[group.length - 1].nextSibling },
-      moved: false
-    };
-    group.forEach((g) => g.classList.add('drag'));
-    item.classList.add('drag-lead');
+  function startDrag(kind, lead, at) {
+    const group = kind === 'head' ? sectionGroup(lead) : groupOf(lead);
+    const last = group[group.length - 1];
+    drag = { kind, lead, group, home: { parent: lead.parentNode, next: last.nextSibling }, moved: false };
+    if (kind === 'head') {
+      // Fold the section away while dragging so it moves as one line.
+      const hidden = group.slice(1).filter((n) => n.nodeType === 1);
+      hidden.forEach((n) => n.classList.add('drag-hidden'));
+      if (hidden.length) lead.dataset.more = hidden.length === 1 ? '+1 block' : `+${hidden.length} blocks`;
+      lead.classList.add('drag', 'drag-lead');
+    } else {
+      group.forEach((g) => g.classList.add('drag'));
+      lead.classList.add('drag-lead');
+    }
     el.content.classList.add('dragging');
     el.content.classList.remove('over-grip');
     getSelection().removeAllRanges();
     moveTo(at.clientY);
   }
 
-  // Put the dragged group before or after the item group under the pointer.
   function moveTo(y) {
+    if (drag.kind === 'head') {
+      const targets = dropTargets(drag.lead, drag.group);
+      const anchor = targets.find((t) => { const r = t.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
+      const after = drag.group[drag.group.length - 1].nextSibling;
+      // Already right before that spot? Nothing to do (ignoring blank text between blocks).
+      let n = after;
+      while (n && n.nodeType === 3 && !n.textContent.trim()) n = n.nextSibling;
+      if (n === anchor) return;
+      moveNodes(drag.group, el.content, anchor);
+      drag.moved = true;
+      return;
+    }
+    // Checklist item: before or after the item group under the pointer.
     const items = [...el.content.querySelectorAll('ul.checklist > li:not(.note)')]
       .filter((it) => !drag.group.includes(it));
     for (const it of items) {
@@ -566,9 +717,7 @@
       const before = y < (top + bottom) / 2;
       const anchor = before ? it : g[g.length - 1].nextSibling;
       if (anchor === drag.group[0] || (anchor && drag.group.includes(anchor))) return;
-      const frag = document.createDocumentFragment();
-      drag.group.forEach((n) => frag.appendChild(n));
-      it.parentNode.insertBefore(frag, anchor);
+      moveNodes(drag.group, it.parentNode, anchor);
       drag.moved = true;
       return;
     }
@@ -577,28 +726,27 @@
   function endDrag(cancel) {
     if (!drag) return;
     if (cancel && drag.moved) {
-      const frag = document.createDocumentFragment();
-      drag.group.forEach((n) => frag.appendChild(n));
-      drag.home.parent.insertBefore(frag, drag.home.next && drag.home.next.parentNode === drag.home.parent ? drag.home.next : null);
+      const { parent, next } = drag.home;
+      moveNodes(drag.group, parent, next && next.parentNode === parent ? next : null);
     }
-    drag.group.forEach((g) => g.classList.remove('drag', 'drag-lead'));
+    drag.group.forEach((g) => { if (g.nodeType === 1) { g.classList.remove('drag', 'drag-lead', 'drag-hidden'); delete g.dataset.more; } });
     el.content.classList.remove('dragging');
     const moved = drag.moved && !cancel;
-    // Leave the caret at the end of the moved item.
-    const lead = drag.group[0];
+    const lead = drag.lead;
     drag = null;
-    el.content.focus();
+    el.content.focus({ preventScroll: true });
     placeCaret(lead);
+    lead.scrollIntoView({ block: 'nearest' });
     // Remove any list emptied by moving its last item away.
     el.content.querySelectorAll('ul.checklist:empty').forEach((u) => u.remove());
-    if (moved || cancel) onContentChange();
+    if (moved || cancel) { onContentChange(); renderList(); }
   }
 
   document.addEventListener('pointermove', (e) => {
     if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 5) cancelHold(); // normal text selection
     if (!drag) return;
     e.preventDefault();
-    if (!getSelection().isCollapsed || getSelection().rangeCount) getSelection().removeAllRanges();
+    if (getSelection().rangeCount) getSelection().removeAllRanges();
     // Scroll when dragging near the top or bottom edge.
     const r = el.scroller.getBoundingClientRect();
     if (e.clientY < r.top + 40) el.scroller.scrollTop -= 12;
@@ -611,6 +759,64 @@
   // While holding, stop the browser from starting a text selection or native drag.
   el.content.addEventListener('selectstart', (e) => { if (drag) e.preventDefault(); });
   el.content.addEventListener('dragstart', (e) => { if (drag || hold) e.preventDefault(); });
+
+  // ---------- Drag sections in the sidebar ----------
+  // Drag a heading in the sidebar's section list to move that section within the note.
+  let swallowClick = false;
+
+  el.list.addEventListener('pointerdown', (e) => {
+    const row = e.target.closest('[data-sec]');
+    if (!row || e.button !== 0) return;
+    side = { row, startY: e.clientY, active: false, anchorId: undefined };
+  });
+
+  document.addEventListener('pointermove', (e) => {
+    if (!side) return;
+    if (!side.active) {
+      if (Math.abs(e.clientY - side.startY) < 5) return;
+      side.active = true;
+      side.row.classList.add('dragging');
+      el.list.classList.add('sorting');
+    }
+    e.preventDefault();
+    // Scroll the sidebar near its edges.
+    const lr = el.list.getBoundingClientRect();
+    if (e.clientY < lr.top + 30) el.list.scrollTop -= 10;
+    else if (e.clientY > lr.bottom - 30) el.list.scrollTop += 10;
+    const h = headById(side.row.dataset.sec);
+    if (!h) return;
+    const group = sectionGroup(h);
+    const ok = new Set(dropTargets(h, group).map((x) => x.dataset.id));
+    const rows = [...el.list.querySelectorAll('[data-sec]')];
+    const target = rows.find((r) => ok.has(r.dataset.sec) && (() => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; })());
+    rows.forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+    if (target) target.classList.add('drop-before');
+    else rows[rows.length - 1].classList.add('drop-after');
+    side.anchorId = target ? target.dataset.sec : null;
+  });
+
+  document.addEventListener('pointerup', () => {
+    if (!side) return;
+    const s2 = side;
+    side = null;
+    if (!s2.active) return; // plain click: handled by the click listener (scrolls to the section)
+    swallowClick = true;
+    el.list.classList.remove('sorting');
+    const h = headById(s2.row.dataset.sec);
+    if (h && s2.anchorId !== undefined) {
+      const anchor = s2.anchorId ? headById(s2.anchorId) : null;
+      const group = sectionGroup(h);
+      if (!group.includes(anchor)) {
+        moveNodes(group, el.content, anchor);
+        onContentChange();
+      }
+    }
+    renderList();
+    if (h) scrollToSection(h.dataset.id);
+  });
+  el.list.addEventListener('click', (e) => { if (swallowClick) { swallowClick = false; e.stopImmediatePropagation(); } }, true);
+
+  const headById = (id) => [...el.content.querySelectorAll(HEADS)].find((x) => x.dataset.id === id && x.parentNode === el.content);
 
   // Paste and drop as plain text so outside formatting doesn't leak in.
   el.content.addEventListener('paste', (e) => {
@@ -653,6 +859,16 @@
 
   function renderPicker() {
     const q = el.pickQ.value.trim().toLowerCase();
+    // Sections: this note's headings first, then headings in other notes once you type.
+    const here = current();
+    const secRows = [];
+    sectionsOf(here).filter((h) => h.text && (!q || h.text.toLowerCase().includes(q)))
+      .forEach((h) => secRows.push({ id: here.id, sec: h, here: true }));
+    if (q) {
+      notes.filter((n) => n.id !== currentId).forEach((n) => sectionsOf(n)
+        .filter((h) => h.text && (h.text.toLowerCase().includes(q) || titleOf(n).toLowerCase().includes(q)))
+        .forEach((h) => secRows.push({ id: n.id, sec: h })));
+    }
     const matches = notes
       .filter((n) => n.id !== currentId)
       .filter((n) => !q || titleOf(n).toLowerCase().includes(q))
@@ -661,13 +877,14 @@
         return ax - bx || b.updated - a.updated;
       })
       .slice(0, 30);
-    pickRows = matches.map((n) => ({ id: n.id }));
+    pickRows = matches.map((n) => ({ id: n.id })).concat(secRows.slice(0, 40));
     const exact = matches.some((n) => titleOf(n).toLowerCase() === q);
     if (q && !exact) pickRows.push({ create: el.pickQ.value.trim() });
     pickSel = Math.min(pickSel, Math.max(0, pickRows.length - 1));
     if (!pickRows.length) { el.pickList.innerHTML = '<li class="none">Type a name to create a new note</li>'; return; }
     el.pickList.innerHTML = pickRows.map((r, i) => {
       if (r.create) return `<li data-i="${i}" class="${i === pickSel ? 'sel' : ''}"><span class="pt new">+ New note “${esc(r.create)}”</span></li>`;
+      if (r.sec) return `<li data-i="${i}" class="${i === pickSel ? 'sel' : ''}"><span class="pt"><span class="hash">#</span> ${esc(r.sec.text)}</span><span class="pp">${r.here ? 'Section in this note' : esc(titleOf(byId(r.id)))}</span></li>`;
       const n = byId(r.id);
       return `<li data-i="${i}" class="${i === pickSel ? 'sel' : ''}"><span class="pt">${esc(titleOf(n))}</span><span class="pp">${esc(summary(n).first)}</span></li>`;
     }).join('');
@@ -679,10 +896,10 @@
     if (!r) return;
     const target = r.create ? createNote(r.create) : byId(r.id);
     closePicker(true);
-    insertLink(target);
+    insertLink(target, r.sec);
   }
 
-  function insertLink(target) {
+  function insertLink(target, sec) {
     const s = selectionInEditor();
     if (!s) return;
     const r = s.getRangeAt(0);
@@ -690,6 +907,7 @@
     const a = document.createElement('a');
     a.className = 'note-link';
     a.dataset.note = target.id;
+    if (sec) { a.dataset.section = sec.id; a.dataset.label = sec.text; }
     a.setAttribute('contenteditable', 'false');
     a.textContent = titleOf(target);
     const space = document.createTextNode('\u00a0');
@@ -729,7 +947,7 @@
     notes = notes.filter((n) => n.id !== currentId);
     scheduleSave();
     // Go back if we came here through a link, otherwise to the most recent note.
-    while (history.length && !byId(history[history.length - 1])) history.pop();
+    while (history.length && (!byId(history[history.length - 1].id))) history.pop();
     if (history.length) { goBack(); return; }
     const next = [...notes].sort((a, b) => b.updated - a.updated)[0];
     open(next ? next.id : null);
