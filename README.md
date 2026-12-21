@@ -14,8 +14,8 @@ A simple, dark-themed notes app for Windows.
 ## Get the app
 
 **Download a build:** open the repo's **Actions** tab → latest *Build Windows app* run → download **Notez-windows**. Inside are:
-- `Notez Setup 1.3.0.exe` – installer (adds a Start menu shortcut)
-- `Notez 1.3.0.exe` – portable, runs without installing
+- `Notez Setup 1.3.1.exe` – installer (adds a Start menu shortcut)
+- `Notez 1.3.1.exe` – portable, runs without installing
 
 Windows SmartScreen may warn because the app isn't code-signed: click **More info → Run anyway**.
 
@@ -51,6 +51,8 @@ Type these at the start of an empty line, then press Space:
 | Ctrl+F | Search notes |
 | Ctrl+K | Link to a note or section |
 | Ctrl+Alt+1 / 2 / 3 / 0 | Title / Heading / Subheading / Body text |
+| Ctrl+Z | Undo, including links, checklists, ticks, headings and drags |
+| Ctrl+Y or Ctrl+Shift+Z | Redo |
 | Ctrl+B / I / U | Bold / italic / underline |
 | Ctrl+Shift+8 / 7 / 9 | Bulleted / numbered list / checklist |
 | Ctrl+Enter | Tick or untick a checklist item |

@@ -230,6 +230,7 @@
 
   function open(id) {
     currentId = id;
+    lastKind = null;
     const n = current();
     renderList();
     updateBack();
@@ -300,6 +301,129 @@
     }
   });
 
+  // ---------- Undo / redo ----------
+  // The browser's own undo misses the app's own changes (links, checklists, ticks, headings
+  // from shortcuts, drags), so Notez keeps its own history per note: a snapshot of the note
+  // and the caret before each change. Typing is grouped into words; every other change is
+  // one step. Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes.
+  const histories = new Map(); // note id -> { undo: [], redo: [] }
+  const MAX_STEPS = 300;
+  let applying = false;
+  let opOpen = false;          // one step per user action, however many edits it makes
+  let lastKind = null, lastTime = 0, lastData = '';
+
+  function hist() {
+    if (!histories.has(currentId)) histories.set(currentId, { undo: [], redo: [] });
+    return histories.get(currentId);
+  }
+
+  function pathOf(node) {
+    const p = [];
+    while (node && node !== el.content) {
+      const parent = node.parentNode;
+      if (!parent) return null;
+      p.unshift([...parent.childNodes].indexOf(node));
+      node = parent;
+    }
+    return node ? p : null;
+  }
+  function nodeAt(p) {
+    let n = el.content;
+    for (const i of p) { n = n && n.childNodes[i]; }
+    return n || null;
+  }
+  function snapshot() {
+    let sel = null;
+    const s = selectionInEditor();
+    if (s) {
+      const r = s.getRangeAt(0);
+      sel = { s: pathOf(r.startContainer), so: r.startOffset, e: pathOf(r.endContainer), eo: r.endOffset };
+    }
+    return { html: el.content.innerHTML, sel };
+  }
+
+  // Record the state before a change. kind: 'type' | 'delete' (grouped) or 'cmd' (always its own step).
+  function checkpoint(kind = 'cmd', data = '') {
+    if (applying || !current() || el.note.hidden) return;
+    const now = Date.now();
+    if (kind === 'cmd') {
+      if (opOpen) return;
+      opOpen = true;
+      setTimeout(() => { opOpen = false; });
+    } else {
+      const sameRun = lastKind === kind && now - lastTime < 1200 && !(kind === 'type' && /\s/.test(lastData) && !/\s/.test(data));
+      lastTime = now; lastData = data;
+      if (sameRun) return;
+    }
+    lastKind = kind;
+    if (kind === 'cmd') lastTime = now;
+    const h = hist();
+    const snap = snapshot();
+    if (h.undo.length && h.undo[h.undo.length - 1].html === snap.html) { h.redo.length = 0; return; }
+    h.undo.push(snap);
+    if (h.undo.length > MAX_STEPS) h.undo.shift();
+    h.redo.length = 0;
+  }
+
+  function applyState(st) {
+    applying = true;
+    el.content.innerHTML = st.html;
+    applying = false;
+    let placed = false;
+    if (st.sel && st.sel.s && st.sel.e) {
+      try {
+        const r = document.createRange();
+        r.setStart(nodeAt(st.sel.s), st.sel.so);
+        r.setEnd(nodeAt(st.sel.e), st.sel.eo);
+        el.content.focus({ preventScroll: true });
+        const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+        placed = true;
+      } catch {}
+    }
+    if (!placed) { el.content.focus({ preventScroll: true }); placeCaret(el.content.lastChild || el.content); }
+    const s2 = getSelection();
+    if (s2.rangeCount) {
+      const n = s2.anchorNode.nodeType === 3 ? s2.anchorNode.parentNode : s2.anchorNode;
+      n && n.scrollIntoView && n.scrollIntoView({ block: 'nearest' });
+    }
+    lastKind = null;
+    ensureHeadingIds(el.content);
+    refreshLinks();
+    current().content = serialize();
+    updateBlank();
+    touch();
+    renderList();
+    updateToolbar();
+  }
+
+  function undo() { step('undo', 'redo'); }
+  function redo() { step('redo', 'undo'); }
+  function step(from, to) {
+    if (!current() || el.note.hidden) return;
+    const h = hist();
+    const now = snapshot();
+    // Skip steps that changed nothing.
+    while (h[from].length && h[from][h[from].length - 1].html === now.html) h[from].pop();
+    if (!h[from].length) return;
+    h[to].push(now);
+    applyState(h[from].pop());
+  }
+
+  // Native edits announce themselves here, before they happen.
+  el.content.addEventListener('beforeinput', (e) => {
+    const t = e.inputType;
+    if (t === 'historyUndo') { e.preventDefault(); undo(); return; }
+    if (t === 'historyRedo') { e.preventDefault(); redo(); return; }
+    if (t === 'insertText' || t === 'insertReplacementText' || t === 'insertCompositionText') checkpoint('type', e.data || '');
+    else if (t.startsWith('delete') && t !== 'deleteByDrag' && t !== 'deleteByCut') checkpoint('delete');
+    else checkpoint('cmd');
+  });
+
+  // The right-click menu's Undo / Redo (sent from the main process).
+  if (window.notesApi && window.notesApi.onMenu) {
+    window.notesApi.onMenu((cmd) => { if (cmd === 'undo') undo(); else if (cmd === 'redo') redo(); });
+  }
+
   // ---------- Editor helpers ----------
   function updateBlank() {
     const t = el.content.textContent.trim();
@@ -333,6 +457,7 @@
   }
 
   function exec(cmd, val = null) {
+    checkpoint('cmd');
     el.content.focus();
     document.execCommand(cmd, false, val);
     normalize();
@@ -356,6 +481,7 @@
   }
 
   function setBlock(tag) {
+    checkpoint('cmd');
     const b = currentBlock();
     // A heading inside a list item: lift it out of the list first.
     if (b && b.tagName === 'LI' && tag !== 'p') exec(b.parentNode.tagName === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
@@ -373,6 +499,7 @@
   }
 
   function toggleChecklist() {
+    checkpoint('cmd');
     const b = currentBlock();
     const list = listOf(b);
     if (list && list.tagName === 'UL' && list.classList.contains('checklist')) {
@@ -388,6 +515,7 @@
   }
 
   function toggleItem(li) {
+    checkpoint('cmd');
     li.classList.toggle('checked');
     if (!li.className) li.removeAttribute('class');
     onContentChange();
@@ -475,6 +603,12 @@
   el.content.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
 
+    if (mod && !e.altKey && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+      e.preventDefault();
+      if (e.key.toLowerCase() === 'y' || e.shiftKey) redo(); else undo();
+      return;
+    }
+
     if (e.key === ' ' && !mod) {
       const b = currentBlock();
       const s = selectionInEditor();
@@ -485,6 +619,7 @@
         const typed = pre.toString();
         if (shortcuts[typed] && b.textContent === typed) {
           e.preventDefault();
+          checkpoint('cmd');
           b.innerHTML = '<br>';
           placeCaret(b, true);
           shortcuts[typed]();
@@ -544,6 +679,7 @@
   });
 
   function setItemNote(li, on) {
+    checkpoint('cmd');
     li.classList.toggle('note', on);
     if (on) li.classList.remove('checked');
     if (!li.className) li.removeAttribute('class');
@@ -577,6 +713,8 @@
     if (t.slice(o - 2, o) === '[[') {
       const r = document.createRange();
       r.setStart(s.anchorNode, o - 2); r.setEnd(s.anchorNode, o);
+      checkpoint('cmd');
+      linkFromBrackets = true;
       s.removeAllRanges(); s.addRange(r);
       document.execCommand('delete');
       onContentChange();
@@ -674,6 +812,7 @@
   function cancelHold() { if (hold) { clearTimeout(hold.timer); hold = null; } }
 
   function startDrag(kind, lead, at) {
+    checkpoint('cmd');
     const group = kind === 'head' ? sectionGroup(lead) : groupOf(lead);
     const last = group[group.length - 1];
     drag = { kind, lead, group, home: { parent: lead.parentNode, next: last.nextSibling }, moved: false };
@@ -807,6 +946,7 @@
       const anchor = s2.anchorId ? headById(s2.anchorId) : null;
       const group = sectionGroup(h);
       if (!group.includes(anchor)) {
+        checkpoint('cmd');
         moveNodes(group, el.content, anchor);
         onContentChange();
       }
@@ -821,11 +961,13 @@
   // Paste and drop as plain text so outside formatting doesn't leak in.
   el.content.addEventListener('paste', (e) => {
     e.preventDefault();
+    checkpoint('cmd');
     const text = e.clipboardData.getData('text/plain');
     if (text) exec('insertText', text);
   });
   el.content.addEventListener('drop', (e) => {
     e.preventDefault();
+    checkpoint('cmd');
     const text = e.dataTransfer.getData('text/plain');
     if (!text) return;
     const r = document.caretRangeFromPoint(e.clientX, e.clientY);
@@ -849,8 +991,10 @@
     el.pickQ.select();
   }
 
+  let linkFromBrackets = false; // the [[ that opened the picker was already recorded as a step
   function closePicker(restore = true) {
     el.picker.hidden = true;
+    setTimeout(() => { linkFromBrackets = false; });
     if (restore && savedRange) {
       el.content.focus();
       const s = getSelection(); s.removeAllRanges(); s.addRange(savedRange);
@@ -902,6 +1046,8 @@
   function insertLink(target, sec) {
     const s = selectionInEditor();
     if (!s) return;
+    // Undo after a link typed with [[ brings back the [[ text; otherwise it just removes the link.
+    if (!linkFromBrackets) checkpoint('cmd');
     const r = s.getRangeAt(0);
     r.deleteContents();
     const a = document.createElement('a');

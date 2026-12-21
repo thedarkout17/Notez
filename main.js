@@ -63,8 +63,10 @@ function contextMenu(win, params) {
   }
   if (params.isEditable) {
     items.push(
-      { role: 'undo', enabled: params.editFlags.canUndo },
-      { role: 'redo', enabled: params.editFlags.canRedo },
+      // Notez keeps its own undo history (it covers links, checklists and drags), so these
+      // ask the page to undo rather than using the browser's built-in undo.
+      { label: 'Undo', accelerator: 'CmdOrCtrl+Z', click: () => win.webContents.send('menu', 'undo') },
+      { label: 'Redo', accelerator: 'CmdOrCtrl+Y', click: () => win.webContents.send('menu', 'redo') },
       { type: 'separator' },
       { role: 'cut', enabled: params.editFlags.canCut },
       { role: 'copy', enabled: params.editFlags.canCopy },
