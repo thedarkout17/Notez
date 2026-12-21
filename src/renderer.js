@@ -482,15 +482,135 @@
   });
 
   // Clicks: tick checkboxes and follow note links.
+  // A checklist item has a 22px drag-handle gutter, then the 26px checkbox, then its text.
+  const GRIP = 22, BOX = 48;
+  const gutterX = (li, e) => e.clientX - li.getBoundingClientRect().left;
+
   el.content.addEventListener('mousedown', (e) => {
     const li = e.target.closest('ul.checklist > li:not(.note)');
     if (li && e.target === li) {
-      const r = li.getBoundingClientRect();
-      if (e.clientX - r.left < 26) { e.preventDefault(); toggleItem(li); return; }
+      const x = gutterX(li, e);
+      if (x >= GRIP && x < BOX) { e.preventDefault(); toggleItem(li); return; }
     }
     const a = e.target.closest('a.note-link');
     if (a && e.button === 0) { e.preventDefault(); followLink(a.dataset.note); }
   });
+
+  // ---------- Drag checklist items to reorder ----------
+  // Grab the dotted handle to drag at once, or press and hold anywhere on an item.
+  // An item's note lines (Tab lines under it) move with it.
+  const HOLD_MS = 350;
+  let hold = null;   // pending press-and-hold
+  let drag = null;   // active drag
+
+  const itemOf = (li) => {
+    while (li && li.classList.contains('note')) li = li.previousElementSibling;
+    return li;
+  };
+  const groupOf = (item) => {
+    const g = [item];
+    let n = item.nextElementSibling;
+    while (n && n.classList.contains('note')) { g.push(n); n = n.nextElementSibling; }
+    return g;
+  };
+
+  el.content.addEventListener('mousemove', (e) => {
+    if (drag) return;
+    const li = e.target.closest('ul.checklist > li:not(.note)');
+    el.content.classList.toggle('over-grip', !!li && e.target === li && gutterX(li, e) < GRIP);
+  });
+
+  el.content.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || drag) return;
+    const li = e.target.closest('ul.checklist > li');
+    if (!li || e.target.closest('a.note-link')) return;
+    const item = itemOf(li);
+    if (!item) return;
+    const x = gutterX(li, e);
+    if (e.target === li && x >= GRIP && x < BOX && !li.classList.contains('note')) return; // checkbox
+    if (e.target === li && x < GRIP && !li.classList.contains('note')) {
+      e.preventDefault();
+      startDrag(item, e);
+      return;
+    }
+    hold = { item, x: e.clientX, y: e.clientY, id: e.pointerId,
+      timer: setTimeout(() => { const h = hold; hold = null; if (h) startDrag(h.item, h); }, HOLD_MS) };
+  });
+
+  function cancelHold() { if (hold) { clearTimeout(hold.timer); hold = null; } }
+
+  function startDrag(item, at) {
+    const group = groupOf(item);
+    drag = {
+      group, list: item.parentNode,
+      home: { parent: item.parentNode, next: group[group.length - 1].nextSibling },
+      moved: false
+    };
+    group.forEach((g) => g.classList.add('drag'));
+    item.classList.add('drag-lead');
+    el.content.classList.add('dragging');
+    el.content.classList.remove('over-grip');
+    getSelection().removeAllRanges();
+    moveTo(at.clientY);
+  }
+
+  // Put the dragged group before or after the item group under the pointer.
+  function moveTo(y) {
+    const items = [...el.content.querySelectorAll('ul.checklist > li:not(.note)')]
+      .filter((it) => !drag.group.includes(it));
+    for (const it of items) {
+      const g = groupOf(it);
+      const top = it.getBoundingClientRect().top;
+      const bottom = g[g.length - 1].getBoundingClientRect().bottom;
+      if (y < top || y > bottom) continue;
+      const before = y < (top + bottom) / 2;
+      const anchor = before ? it : g[g.length - 1].nextSibling;
+      if (anchor === drag.group[0] || (anchor && drag.group.includes(anchor))) return;
+      const frag = document.createDocumentFragment();
+      drag.group.forEach((n) => frag.appendChild(n));
+      it.parentNode.insertBefore(frag, anchor);
+      drag.moved = true;
+      return;
+    }
+  }
+
+  function endDrag(cancel) {
+    if (!drag) return;
+    if (cancel && drag.moved) {
+      const frag = document.createDocumentFragment();
+      drag.group.forEach((n) => frag.appendChild(n));
+      drag.home.parent.insertBefore(frag, drag.home.next && drag.home.next.parentNode === drag.home.parent ? drag.home.next : null);
+    }
+    drag.group.forEach((g) => g.classList.remove('drag', 'drag-lead'));
+    el.content.classList.remove('dragging');
+    const moved = drag.moved && !cancel;
+    // Leave the caret at the end of the moved item.
+    const lead = drag.group[0];
+    drag = null;
+    el.content.focus();
+    placeCaret(lead);
+    // Remove any list emptied by moving its last item away.
+    el.content.querySelectorAll('ul.checklist:empty').forEach((u) => u.remove());
+    if (moved || cancel) onContentChange();
+  }
+
+  document.addEventListener('pointermove', (e) => {
+    if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 5) cancelHold(); // normal text selection
+    if (!drag) return;
+    e.preventDefault();
+    if (!getSelection().isCollapsed || getSelection().rangeCount) getSelection().removeAllRanges();
+    // Scroll when dragging near the top or bottom edge.
+    const r = el.scroller.getBoundingClientRect();
+    if (e.clientY < r.top + 40) el.scroller.scrollTop -= 12;
+    else if (e.clientY > r.bottom - 40) el.scroller.scrollTop += 12;
+    moveTo(e.clientY);
+  });
+  document.addEventListener('pointerup', () => { cancelHold(); endDrag(false); });
+  document.addEventListener('pointercancel', () => { cancelHold(); endDrag(true); });
+  document.addEventListener('keydown', (e) => { if (drag && e.key === 'Escape') { e.preventDefault(); endDrag(true); } }, true);
+  // While holding, stop the browser from starting a text selection or native drag.
+  el.content.addEventListener('selectstart', (e) => { if (drag) e.preventDefault(); });
+  el.content.addEventListener('dragstart', (e) => { if (drag || hold) e.preventDefault(); });
 
   // Paste and drop as plain text so outside formatting doesn't leak in.
   el.content.addEventListener('paste', (e) => {
